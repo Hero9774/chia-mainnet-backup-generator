@@ -1,5 +1,7 @@
 # Chia Mainnet Backup Generator
 
+![Screenshot der Anwendung](screenshot.png)
+
 GUI-Anwendung (Tkinter, Dark-Theme) zur Generierung von automatisierten Backup-Skripten für die Chia-Blockchain-Datenbank unter Linux.
 
 ## Funktionen
