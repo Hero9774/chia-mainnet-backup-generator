@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "mainnet_db": "/home/hero/.chia/mainnet/db/blockchain_v2_mainnet.sqlite",
+  "wallet_db": "/home/hero/.chia/mainnet/wallet/db/blockchain_wallet_v2_*.sqlite",
+  "use_wallet": true,
+  "work_dir": "/media/hero/temp/temp",
+  "output_dir": "/mnt/backup_lw3/Chia_Block",
+  "script_output": "/home/hero/chia_backup_service",
+  "service_name": "chia-backup",
+  "schedule_type": "monthly",
+  "schedule_day": "3",
+  "schedule_hour": "03",
+  "schedule_minute": "00",
+  "compression_level": "6",
+  "lz4_options": {
+    "overwrite": true,
+    "preserve": false,
+    "remove": true,
+    "verbose": true,
+    "quiet": false,
+    "test": false,
+    "favor_dec": false
+  }
+}

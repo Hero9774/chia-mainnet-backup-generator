@@ -5,8 +5,9 @@ Erstellt systemd Service und Timer für automatische Chia-Mainnet-Backups
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox, scrolledtext, filedialog
 import os
+import json
 import subprocess
 import shutil
 from pathlib import Path
@@ -25,15 +26,42 @@ class FileBrowserDialog(tk.Toplevel):
         self.show_hidden = False
 
         self.title(title)
-        self.geometry("760x530")
+        self.geometry("920x680")
         self.configure(bg=colors['bg'])
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
 
+        self._create_icons()
         self._build_ui()
         self._refresh()
         self.wait_window()
+
+    def _create_icons(self):
+        bg = self.colors['bg']
+        S = 24
+
+        # Folder icon: blue with tab notch at top-left
+        self._icon_dir = tk.PhotoImage(width=S, height=S)
+        self._icon_dir.put(bg,         to=(0, 0, S, S))
+        self._icon_dir.put('#7dd3fc',  to=(0, 3, 7, 5))
+        self._icon_dir.put('#7dd3fc',  to=(0, 5, S, S - 1))
+
+        # Generic file icon: gray document with dog-ear corner
+        self._icon_file = tk.PhotoImage(width=S, height=S)
+        self._icon_file.put(bg,        to=(0, 0, S, S))
+        self._icon_file.put('#888888', to=(1, 0, S - 4, S - 1))
+        self._icon_file.put('#888888', to=(S - 4, 4, S - 1, S - 1))
+        self._icon_file.put('#bbbbbb', to=(S - 4, 0, S - 1, 4))
+
+        # SQLite icon: green document with table lines
+        self._icon_sqlite = tk.PhotoImage(width=S, height=S)
+        self._icon_sqlite.put(bg,        to=(0, 0, S, S))
+        self._icon_sqlite.put('#4ade80', to=(1, 0, S - 4, S - 1))
+        self._icon_sqlite.put('#4ade80', to=(S - 4, 4, S - 1, S - 1))
+        self._icon_sqlite.put('#2db865', to=(S - 4, 0, S - 1, 4))
+        for ly in [6, 9, 12]:
+            self._icon_sqlite.put(bg, to=(3, ly, S - 5, ly + 1))
 
     def _build_ui(self):
         c = self.colors
@@ -55,7 +83,12 @@ class FileBrowserDialog(tk.Toplevel):
         tk.Button(path_frame, text="/media",
                   bg=c['button_bg'], fg=c['accent'], activebackground=c['button_hover'],
                   font=('Arial', 11, 'bold'), relief='flat', padx=8, pady=4,
-                  command=lambda: self._navigate_to('/media/hero')).pack(side='left', padx=(0, 8))
+                  command=lambda: self._navigate_to('/media/hero')).pack(side='left', padx=(0, 4))
+
+        tk.Button(path_frame, text="Netzlaufwerk",
+                  bg=c['button_bg'], fg=c['accent'], activebackground=c['button_hover'],
+                  font=('Arial', 11, 'bold'), relief='flat', padx=8, pady=4,
+                  command=self._open_smb_dialog).pack(side='left', padx=(0, 8))
 
         self._hidden_btn = tk.Button(path_frame, text="Versteckte: aus",
                   bg=c['button_bg'], fg=c['fg'], activebackground=c['button_hover'],
@@ -75,34 +108,32 @@ class FileBrowserDialog(tk.Toplevel):
                   font=('Arial', 11), relief='flat', padx=8, pady=4,
                   command=self._navigate_to_path).pack(side='left', padx=(4, 0))
 
-        # Spalten-Header
-        header = tk.Frame(self, bg=c['button_bg'])
-        header.pack(fill='x', padx=10)
-        tk.Label(header, text="  Typ      Name", bg=c['button_bg'], fg=c['accent'],
-                 font=('Arial', 10, 'bold'), anchor='w').pack(side='left', padx=4, pady=2)
+        # Treeview (mit Icon-Unterstützung)
+        tv_style = ttk.Style()
+        tv_style.configure('Browser.Treeview',
+                           background=c['text_bg'], foreground=c['fg'],
+                           fieldbackground=c['text_bg'],
+                           font=('Arial', 11), rowheight=32, borderwidth=0)
+        tv_style.map('Browser.Treeview',
+                     background=[('selected', c['button_hover'])],
+                     foreground=[('selected', c['accent'])])
 
-        # Listbox + Scrollbar
         list_frame = tk.Frame(self, bg=c['bg'])
         list_frame.pack(fill='both', expand=True, padx=10, pady=(0, 6))
 
         scrollbar = tk.Scrollbar(list_frame, bg=c['button_bg'])
         scrollbar.pack(side='right', fill='y')
 
-        self.listbox = tk.Listbox(
-            list_frame,
-            bg=c['text_bg'], fg=c['fg'],
-            selectbackground=c['button_hover'], selectforeground=c['accent'],
-            font=('Courier', 12),
-            relief='flat', borderwidth=0,
-            activestyle='none',
-            yscrollcommand=scrollbar.set
-        )
+        self.listbox = ttk.Treeview(list_frame, style='Browser.Treeview',
+                                    columns=(), show='tree', selectmode='browse',
+                                    yscrollcommand=scrollbar.set)
+        self.listbox.column('#0', stretch=True, minwidth=200)
         self.listbox.pack(side='left', fill='both', expand=True)
         scrollbar.config(command=self.listbox.yview)
 
         self.listbox.bind('<Double-Button-1>', self._on_double_click)
         self.listbox.bind('<Return>', self._on_double_click)
-        self.listbox.bind('<<ListboxSelect>>', self._on_select)
+        self.listbox.bind('<<TreeviewSelect>>', self._on_select)
 
         # Auswahl-Zeile
         entry_frame = tk.Frame(self, bg=c['bg'])
@@ -130,7 +161,7 @@ class FileBrowserDialog(tk.Toplevel):
 
     def _refresh(self):
         self.path_var.set(str(self.current_dir))
-        self.listbox.delete(0, tk.END)
+        self.listbox.delete(*self.listbox.get_children())
         self.items = []
 
         try:
@@ -141,15 +172,24 @@ class FileBrowserDialog(tk.Toplevel):
         dirs  = sorted([e for e in all_entries if e.is_dir()  and (self.show_hidden or not e.name.startswith('.'))], key=lambda p: p.name.lower())
         files = sorted([e for e in all_entries if e.is_file() and (self.show_hidden or not e.name.startswith('.'))], key=lambda p: p.name.lower())
 
-        for entry in dirs:
-            self.listbox.insert(tk.END, f"  [Ordner]  {entry.name}/")
-            self.listbox.itemconfig(tk.END, fg='#7dd3fc')
+        for i, entry in enumerate(dirs):
+            self.listbox.insert('', 'end', iid=str(i),
+                                image=self._icon_dir,
+                                text=f'  {entry.name}/',
+                                tags=('dir',))
             self.items.append(entry)
 
-        for entry in files:
-            self.listbox.insert(tk.END, f"  [Datei ]  {entry.name}")
+        offset = len(dirs)
+        _sqlite_exts = {'.sqlite', '.db', '.sqlite3', '.db3'}
+        for j, entry in enumerate(files):
+            icon = self._icon_sqlite if entry.suffix.lower() in _sqlite_exts else self._icon_file
+            self.listbox.insert('', 'end', iid=str(offset + j),
+                                image=icon,
+                                text=f'  {entry.name}',
+                                tags=('file',))
             self.items.append(entry)
 
+        self.listbox.tag_configure('dir', foreground='#7dd3fc')
         self.filename_var.set(str(self.current_dir) if self.mode == 'directory' else '')
 
     def _go_up(self):
@@ -160,10 +200,15 @@ class FileBrowserDialog(tk.Toplevel):
 
     def _toggle_hidden(self):
         self.show_hidden = not self.show_hidden
+        c = self.colors
         if self.show_hidden:
-            self._hidden_btn.config(text="Versteckte: an", fg=self.colors['accent'])
+            self._hidden_btn.config(text="Versteckte: an",
+                                    bg=c['accent'], fg=c['bg'],
+                                    activebackground=c['button_hover'])
         else:
-            self._hidden_btn.config(text="Versteckte: aus", fg=self.colors['fg'])
+            self._hidden_btn.config(text="Versteckte: aus",
+                                    bg=c['button_bg'], fg=c['fg'],
+                                    activebackground=c['button_hover'])
         self._refresh()
 
     def _navigate_to(self, path_str):
@@ -173,16 +218,316 @@ class FileBrowserDialog(tk.Toplevel):
             self._refresh()
 
     def _navigate_to_path(self):
-        path = Path(self.path_var.get()).expanduser()
+        raw = self.path_var.get().strip()
+        if raw.startswith(('smb://', 'cifs://', 'ftp://', 'sftp://', 'nfs://', 'dav://', 'davs://')):
+            self._navigate_to_uri(raw)
+            return
+        path = Path(raw).expanduser()
         if path.is_dir():
             self.current_dir = path.resolve()
             self._refresh()
 
+    def _gvfs_root(self):
+        """Pfad zum GVFS-FUSE-Mountpoint des aktuellen Benutzers."""
+        uid = os.getuid()
+        return Path(f'/run/user/{uid}/gvfs')
+
+    def _uri_to_gvfs_path(self, uri):
+        """Wandelt smb://host/share[/sub] in /run/user/<uid>/gvfs/smb-share:server=host,share=share[/sub] um."""
+        if not uri.startswith('smb://'):
+            return None
+        rest = uri[len('smb://'):].strip('/')
+        if not rest:
+            return None
+        parts = rest.split('/', 2)
+        host = parts[0]
+        share = parts[1] if len(parts) > 1 else None
+        sub = parts[2] if len(parts) > 2 else ''
+        if not share:
+            return self._gvfs_root()
+        mount = self._gvfs_root() / f'smb-share:server={host},share={share}'
+        return mount / sub if sub else mount
+
+    def _split_smb_uri(self, uri):
+        """Zerlegt smb://host/share/sub/path in (share_uri, sub_path)."""
+        rest = uri[len('smb://'):].strip('/')
+        parts = rest.split('/', 2)
+        host = parts[0] if parts else ''
+        share = parts[1] if len(parts) > 1 else ''
+        sub = parts[2] if len(parts) > 2 else ''
+        share_uri = f"smb://{host}" + (f"/{share}" if share else '')
+        return share_uri, sub
+
+    def _navigate_to_uri(self, uri):
+        """Mountet eine Netzwerk-URI via gio und navigiert zum FUSE-Pfad."""
+        if shutil.which('gio') is None:
+            messagebox.showerror("Netzlaufwerk",
+                                 "Das Programm 'gio' wurde nicht gefunden.\n"
+                                 "Bitte installieren: 'glib2.0-bin' bzw. 'glib2'.",
+                                 parent=self)
+            return
+
+        # Bei SMB nur die Freigabe mounten, Unterordner nur in den Pfad einbeziehen
+        if uri.startswith('smb://'):
+            mount_uri, _ = self._split_smb_uri(uri)
+        else:
+            mount_uri = uri
+
+        target = self._uri_to_gvfs_path(uri) if uri.startswith('smb://') else None
+
+        # Bereits gemountet?
+        if target and target.exists():
+            self.current_dir = target.resolve()
+            self._refresh()
+            return
+
+        # Versuch ohne Anmeldedaten (Gast/anonym oder bereits zwischengespeichert)
+        try:
+            res = subprocess.run(['gio', 'mount', mount_uri],
+                                 capture_output=True, text=True, timeout=15,
+                                 input='\n\n\n')
+        except subprocess.TimeoutExpired:
+            res = None
+
+        if not target or not target.exists():
+            # Interaktive Anmeldung anbieten
+            self._smb_credentials_dialog(mount_uri)
+            target = self._uri_to_gvfs_path(uri) if uri.startswith('smb://') else None
+
+        if target and target.exists():
+            self.current_dir = target.resolve()
+            self._refresh()
+        else:
+            # Wenn nur der Unterordner fehlt, wenigstens auf den Share-Mount springen
+            share_target = self._uri_to_gvfs_path(mount_uri) if uri.startswith('smb://') else None
+            if share_target and share_target.exists():
+                self.current_dir = share_target.resolve()
+                self._refresh()
+                messagebox.showwarning("Netzlaufwerk",
+                                       f"Unterordner nicht gefunden – Freigabe geöffnet.\n\n"
+                                       f"Gesucht: {target}", parent=self)
+            else:
+                err = (res.stderr if res else '').strip() or "Mount fehlgeschlagen."
+                messagebox.showerror("Netzlaufwerk", f"Konnte {mount_uri} nicht einbinden:\n{err}", parent=self)
+
+    def _format_mount_name(self, raw):
+        """Macht GVFS-Mountnamen lesbar: 'smb-share:server=H,share=S' -> 'SMB  H / S'."""
+        if raw.startswith('smb-share:'):
+            params = dict(p.split('=', 1) for p in raw[len('smb-share:'):].split(',') if '=' in p)
+            srv = params.get('server', '?')
+            shr = params.get('share', '')
+            usr = params.get('user', '')
+            label = f"SMB   {srv}" + (f" / {shr}" if shr else '')
+            if usr:
+                label += f"   (Benutzer: {usr})"
+            return label
+        for prefix, name in (('ftp:', 'FTP'), ('sftp:', 'SFTP'),
+                             ('dav:', 'WebDAV'), ('davs:', 'WebDAV'),
+                             ('nfs:', 'NFS')):
+            if raw.startswith(prefix):
+                return f"{name}   {raw[len(prefix):]}"
+        return raw
+
+    def _list_gvfs_mounts(self):
+        gv = self._gvfs_root()
+        if not gv.exists():
+            return []
+        try:
+            return sorted([m for m in gv.iterdir() if m.is_dir()], key=lambda p: p.name.lower())
+        except OSError:
+            return []
+
+    def _open_smb_dialog(self):
+        """Dialog zur Eingabe einer SMB-Adresse und Auswahl bereits gemounteter Laufwerke."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Netzlaufwerk öffnen")
+        dlg.configure(bg=self.colors['bg'])
+        dlg.geometry("620x460")
+        dlg.transient(self)
+        dlg.grab_set()
+        c = self.colors
+
+        tk.Label(dlg, text="Neue Netzwerkadresse (z.B. smb://192.168.178.5 oder smb://server/share):",
+                 bg=c['bg'], fg=c['fg'], font=('Arial', 11)).pack(padx=14, pady=(14, 4), anchor='w')
+
+        addr = tk.StringVar(value='smb://')
+        entry = tk.Entry(dlg, textvariable=addr,
+                         bg=c['entry_bg'], fg=c['fg'], insertbackground=c['fg'],
+                         font=('Arial', 12), relief='flat')
+        entry.pack(fill='x', padx=14, ipady=5)
+        entry.icursor('end')
+
+        gv = self._gvfs_root()
+        mounts = self._list_gvfs_mounts()
+
+        tk.Label(dlg, text=f"Bereits eingebunden ({len(mounts)}) unter {gv}:",
+                 bg=c['bg'], fg=c['accent'], font=('Arial', 10)).pack(padx=14, pady=(14, 4), anchor='w')
+
+        list_frame = tk.Frame(dlg, bg=c['bg'])
+        list_frame.pack(fill='both', expand=True, padx=14, pady=(0, 6))
+
+        sb = tk.Scrollbar(list_frame, bg=c['button_bg'])
+        sb.pack(side='right', fill='y')
+
+        mount_lb = tk.Listbox(list_frame, bg=c['text_bg'], fg=c['fg'],
+                              selectbackground=c['button_hover'],
+                              selectforeground=c['accent'],
+                              font=('Arial', 11), relief='flat',
+                              activestyle='none',
+                              yscrollcommand=sb.set)
+        mount_lb.pack(side='left', fill='both', expand=True)
+        sb.config(command=mount_lb.yview)
+
+        if not mounts:
+            mount_lb.insert('end', '  (keine aktiven Mounts)')
+            mount_lb.itemconfig(0, fg='#888888')
+        else:
+            for m in mounts:
+                mount_lb.insert('end', '  ' + self._format_mount_name(m.name))
+
+        def open_selected():
+            sel = mount_lb.curselection()
+            if not sel or not mounts:
+                return
+            target = mounts[sel[0]]
+            dlg.destroy()
+            self.current_dir = target.resolve()
+            self._refresh()
+
+        def unmount_selected():
+            sel = mount_lb.curselection()
+            if not sel or not mounts:
+                return
+            target = mounts[sel[0]]
+            # Aus dem GVFS-Pfad die Original-URI rekonstruieren
+            raw = target.name
+            uri = None
+            if raw.startswith('smb-share:'):
+                params = dict(p.split('=', 1) for p in raw[len('smb-share:'):].split(',') if '=' in p)
+                srv = params.get('server')
+                shr = params.get('share', '')
+                if srv:
+                    uri = f"smb://{srv}/{shr}".rstrip('/')
+            if not uri:
+                messagebox.showinfo("Aushängen", "Diesen Mount-Typ kann der Dialog nicht automatisch aushängen.", parent=dlg)
+                return
+            try:
+                subprocess.run(['gio', 'mount', '-u', uri], capture_output=True, text=True, timeout=15)
+            except Exception:
+                pass
+            # Liste neu aufbauen
+            dlg.destroy()
+            self._open_smb_dialog()
+
+        def go():
+            uri = addr.get().strip()
+            if not uri or uri == 'smb://':
+                return
+            dlg.destroy()
+            self._navigate_to_uri(uri)
+
+        mount_lb.bind('<Double-Button-1>', lambda e: open_selected())
+        mount_lb.bind('<Return>', lambda e: open_selected())
+        entry.bind('<Return>', lambda e: go())
+
+        btn_frame = tk.Frame(dlg, bg=c['bg'])
+        btn_frame.pack(fill='x', padx=14, pady=(6, 14))
+
+        tk.Button(btn_frame, text="Verbinden",
+                  bg=c['accent'], fg=c['bg'], activebackground=c['button_hover'],
+                  font=('Arial', 11, 'bold'), relief='flat', padx=12, pady=5,
+                  command=go).pack(side='right', padx=(6, 0))
+        tk.Button(btn_frame, text="Abbruch",
+                  bg=c['button_bg'], fg=c['fg'], activebackground=c['button_hover'],
+                  font=('Arial', 11), relief='flat', padx=12, pady=5,
+                  command=dlg.destroy).pack(side='right')
+        tk.Button(btn_frame, text="Auswahl öffnen",
+                  bg=c['accent'], fg=c['bg'], activebackground=c['button_hover'],
+                  font=('Arial', 11, 'bold'), relief='flat', padx=12, pady=5,
+                  command=open_selected).pack(side='left')
+        tk.Button(btn_frame, text="Aushängen",
+                  bg=c['button_bg'], fg=c['fg'], activebackground=c['button_hover'],
+                  font=('Arial', 11), relief='flat', padx=12, pady=5,
+                  command=unmount_selected).pack(side='left', padx=(6, 0))
+
+        if mounts:
+            mount_lb.selection_set(0)
+            mount_lb.focus_set()
+        else:
+            entry.focus_set()
+
+    def _smb_credentials_dialog(self, uri):
+        """Fragt Anmeldedaten ab und übergibt sie an 'gio mount' via stdin."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Anmeldung")
+        dlg.configure(bg=self.colors['bg'])
+        dlg.geometry("420x260")
+        dlg.transient(self)
+        dlg.grab_set()
+        c = self.colors
+
+        tk.Label(dlg, text=f"Anmeldung an {uri}",
+                 bg=c['bg'], fg=c['accent'], font=('Arial', 11, 'bold')).pack(padx=14, pady=(14, 8), anchor='w')
+
+        user_var = tk.StringVar(value=os.getenv('USER') or '')
+        dom_var = tk.StringVar(value='WORKGROUP')
+        pwd_var = tk.StringVar()
+        anon_var = tk.BooleanVar(value=False)
+
+        def row(label, var, show=None):
+            f = tk.Frame(dlg, bg=c['bg'])
+            f.pack(fill='x', padx=14, pady=3)
+            tk.Label(f, text=label, bg=c['bg'], fg=c['fg'], font=('Arial', 11), width=10, anchor='e').pack(side='left')
+            e = tk.Entry(f, textvariable=var, bg=c['entry_bg'], fg=c['fg'],
+                         insertbackground=c['fg'], font=('Arial', 11), relief='flat',
+                         show=show or '')
+            e.pack(side='left', fill='x', expand=True, ipady=4, padx=6)
+            return e
+
+        row("Benutzer:", user_var)
+        row("Domäne:", dom_var)
+        row("Passwort:", pwd_var, show='•')
+        tk.Checkbutton(dlg, text="Anonym verbinden", variable=anon_var,
+                       bg=c['bg'], fg=c['fg'], activebackground=c['bg'],
+                       selectcolor=c['entry_bg'], font=('Arial', 10)).pack(anchor='w', padx=14, pady=(6, 0))
+
+        result = {'ok': False}
+
+        def submit():
+            result['ok'] = True
+            dlg.destroy()
+
+        btn_frame = tk.Frame(dlg, bg=c['bg'])
+        btn_frame.pack(fill='x', padx=14, pady=14)
+        tk.Button(btn_frame, text="Verbinden",
+                  bg=c['accent'], fg=c['bg'], activebackground=c['button_hover'],
+                  font=('Arial', 11, 'bold'), relief='flat', padx=12, pady=5,
+                  command=submit).pack(side='right', padx=(6, 0))
+        tk.Button(btn_frame, text="Abbruch",
+                  bg=c['button_bg'], fg=c['fg'], activebackground=c['button_hover'],
+                  font=('Arial', 11), relief='flat', padx=12, pady=5,
+                  command=dlg.destroy).pack(side='right')
+
+        dlg.wait_window()
+        if not result['ok']:
+            return
+
+        # gio mount fragt nacheinander: User, Domäne, Passwort. Bei "Anonym" leeren User senden.
+        if anon_var.get():
+            stdin_data = "\n\n\n"
+        else:
+            stdin_data = f"{user_var.get()}\n{dom_var.get()}\n{pwd_var.get()}\n"
+        try:
+            subprocess.run(['gio', 'mount', uri],
+                           input=stdin_data, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            messagebox.showerror("Netzlaufwerk", "Zeitüberschreitung beim Einbinden.", parent=self)
+
     def _on_double_click(self, event=None):
-        sel = self.listbox.curselection()
+        sel = self.listbox.selection()
         if not sel:
             return
-        entry = self.items[sel[0]]
+        entry = self.items[int(sel[0])]
         if entry.is_dir():
             self.current_dir = entry
             self._refresh()
@@ -191,10 +536,10 @@ class FileBrowserDialog(tk.Toplevel):
             self.destroy()
 
     def _on_select(self, event=None):
-        sel = self.listbox.curselection()
+        sel = self.listbox.selection()
         if not sel:
             return
-        entry = self.items[sel[0]]
+        entry = self.items[int(sel[0])]
         if self.mode == 'file' and entry.is_file():
             self.filename_var.set(entry.name)
         elif self.mode == 'directory' and entry.is_dir():
@@ -202,9 +547,9 @@ class FileBrowserDialog(tk.Toplevel):
 
     def _confirm(self):
         if self.mode == 'directory':
-            sel = self.listbox.curselection()
-            if sel and self.items[sel[0]].is_dir():
-                self.result = str(self.items[sel[0]])
+            sel = self.listbox.selection()
+            if sel and self.items[int(sel[0])].is_dir():
+                self.result = str(self.items[int(sel[0])])
             else:
                 self.result = str(self.current_dir)
         else:
@@ -214,9 +559,9 @@ class FileBrowserDialog(tk.Toplevel):
                 if candidate.exists():
                     self.result = str(candidate)
             else:
-                sel = self.listbox.curselection()
-                if sel and self.items[sel[0]].is_file():
-                    self.result = str(self.items[sel[0]])
+                sel = self.listbox.selection()
+                if sel and self.items[int(sel[0])].is_file():
+                    self.result = str(self.items[int(sel[0])])
         self.destroy()
 
 
@@ -224,7 +569,8 @@ class ChiaBackupGenerator:
     def __init__(self, root):
         self.root = root
         self.root.title("Chia Mainnet Backup Script Generator")
-        self.root.geometry("1100x900")  # Kompakte Größe
+        self.root.geometry("1280x980")
+        self.root.minsize(900, 720)
         
         # Aktuellen Benutzernamen ermitteln
         self.username = os.getenv('USER') or os.getenv('USERNAME') or 'user'
@@ -234,7 +580,7 @@ class ChiaBackupGenerator:
             'mainnet_db': f'/home/{self.username}/.chia/mainnet/db/blockchain_v2_mainnet.sqlite',
             'wallet_db': f'/home/{self.username}/.chia/mainnet/wallet/db/blockchain_wallet_v2_*.sqlite',
             'work_dir': '/tmp/chia_backup_work',
-            'output_dir': f'/home/{self.username}/chia_backups',
+            'output_dir': '/mnt/backup_lw3/Chia_Block',
             'script_output': f'/home/{self.username}/chia_backup_service',
             'service_name': 'chia-backup',
             'compression_level': '6',
@@ -270,6 +616,7 @@ class ChiaBackupGenerator:
         self.configure_styles()
         self.create_widgets()
         self.check_dependencies()
+        self._load_default_profile()
     
     def configure_styles(self):
         """Konfiguriert das Farbschema und die Schriftgrößen"""
@@ -382,6 +729,10 @@ class ChiaBackupGenerator:
                    command=self.generate_script).pack(side='left', padx=5)
         ttk.Button(button_frame, text="Vorschau aktualisieren",
                    command=self.update_preview).pack(side='left', padx=5)
+        ttk.Button(button_frame, text="Profil speichern…",
+                   command=self.save_profile_as).pack(side='left', padx=5)
+        ttk.Button(button_frame, text="Profil laden…",
+                   command=self.load_profile_from).pack(side='left', padx=5)
         ttk.Button(button_frame, text="Beenden",
                    command=self.root.quit).pack(side='right', padx=5)
 
@@ -856,10 +1207,11 @@ sudo systemctl disable {service_name}.timer
     def generate_backup_script(self):
         flags = {'overwrite': '-f', 'preserve': '-k', 'remove': '--rm',
                  'verbose': '-v', 'quiet': '-q', 'favor_dec': '--favor-decSpeed'}
-        lz4_opts = f"-{self.compression_level_var.get()}"
-        lz4_opts += ''.join(f" {v}" for k, v in flags.items() if self.lz4_vars[k].get())
+        lz4_opts_list = [f"-{self.compression_level_var.get()}"]
+        lz4_opts_list += [v for k, v in flags.items() if self.lz4_vars[k].get()]
+        lz4_opts_array = ' '.join(lz4_opts_list)
 
-        test_line = ('    lz4 -t "$OUTPUT_DIR/${name}_$TIMESTAMP.sqlite.lz4"'
+        test_line = ('    lz4 -t "$out"'
                      if self.lz4_vars['test'].get() else '')
 
         script = f"""#!/bin/bash
@@ -873,26 +1225,28 @@ WALLET_DB_PATTERN="{self.wallet_db_var.get()}"
 WORK_DIR="{self.work_dir_var.get()}"
 OUTPUT_DIR="{self.output_dir_var.get()}"
 USE_WALLET={str(self.use_wallet_var.get()).lower()}
-LZ4_OPTS="{lz4_opts}"
+LZ4_OPTS=({lz4_opts_array})
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
 for cmd in sqlite3 lz4; do
     command -v "$cmd" &>/dev/null || {{ echo "FEHLER: '$cmd' nicht installiert." >&2; exit 1; }}
 done
 
+# Komprimiert in WORK_DIR (Staging), NICHT direkt nach OUTPUT_DIR.
+# Erst nach erfolgreichem Abschluss aller Backups wird ins Ziel verschoben.
 backup_db() {{
     local src="$1" name="$2"
     local tmp="$WORK_DIR/${{name}}_$TIMESTAMP.sqlite"
+    local out="$WORK_DIR/${{name}}_$TIMESTAMP.sqlite.lz4"
     echo "Sichere $name..."
     sqlite3 -cmd "PRAGMA busy_timeout=30000;" "$src" "VACUUM INTO '$tmp'"
     echo "Komprimiere $name..."
-    lz4 $LZ4_OPTS "$tmp" "$OUTPUT_DIR/${{name}}_$TIMESTAMP.sqlite.lz4"
+    lz4 "${{LZ4_OPTS[@]}}" "$tmp" "$out"
 {test_line}
 }}
 
 echo "=== Chia Backup gestartet: $(date) ==="
 mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
-find "$OUTPUT_DIR" -maxdepth 1 -name "*.lz4" -delete
 
 backup_db "$MAINNET_DB" "blockchain_v2_mainnet"
 
@@ -906,21 +1260,97 @@ if [ "$USE_WALLET" = "true" ]; then
     fi
 fi
 
-find "$WORK_DIR" -maxdepth 1 -name "*.sqlite" -delete 2>/dev/null || true
+# Übertrage neue Backups erst, NACHDEM alle Schritte erfolgreich waren.
+# Damit bleiben die alten Sicherungen erhalten, falls etwas fehlschlägt.
+shopt -s nullglob
+NEW_FILES=("$WORK_DIR"/*_"$TIMESTAMP".sqlite.lz4)
+shopt -u nullglob
+
+if [ "${{#NEW_FILES[@]}}" -eq 0 ]; then
+    echo "FEHLER: keine neuen Backup-Dateien im Arbeitsverzeichnis." >&2
+    exit 1
+fi
+
+echo "Übertrage ${{#NEW_FILES[@]}} Datei(en) nach $OUTPUT_DIR..."
+for f in "${{NEW_FILES[@]}}"; do
+    mv -f "$f" "$OUTPUT_DIR/"
+done
+
+# Erst jetzt alte Backups (anderer Timestamp) entfernen
+find "$OUTPUT_DIR" -maxdepth 1 -name "*.lz4" ! -name "*_$TIMESTAMP.sqlite.lz4" -delete
+
+# Arbeitsverzeichnis aufräumen
+find "$WORK_DIR" -maxdepth 1 \\( -name "*.sqlite" -o -name "*.lz4" \\) -delete 2>/dev/null || true
+
 echo "=== Backup abgeschlossen: $(date) ==="
 ls -lh "$OUTPUT_DIR"/*.lz4 2>/dev/null || true
 """
         return script
     
+    def _network_mounts_for_paths(self, paths):
+        """Findet alle Netzwerk-Mountpunkte (cifs/nfs/sshfs/fuse-davfs), unter denen
+        einer der gegebenen Pfade liegt. Gibt sortierte Liste der Mountpunkte zurück."""
+        net_fstypes = {'cifs', 'smb3', 'nfs', 'nfs4', 'sshfs',
+                       'fuse.sshfs', 'fuse.davfs', 'davfs', 'fuse.rclone'}
+        mounts = []
+        try:
+            with open('/proc/mounts', 'r') as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[2] in net_fstypes:
+                        mounts.append(parts[1])
+        except OSError:
+            return []
+
+        # Längste Mountpunkte zuerst, damit der spezifischste passt
+        mounts.sort(key=len, reverse=True)
+
+        hits = set()
+        for p in paths:
+            if not p:
+                continue
+            try:
+                resolved = str(Path(p).expanduser())
+            except Exception:
+                resolved = p
+            for mp in mounts:
+                if resolved == mp or resolved.startswith(mp.rstrip('/') + '/'):
+                    hits.add(mp)
+                    break
+        return sorted(hits)
+
     def generate_systemd_service(self):
         """Generiert systemd Service-Datei"""
-        script_path = os.path.join(self.script_output_var.get(), 
+        script_path = os.path.join(self.script_output_var.get(),
                                    f"{self.service_name_var.get()}.sh")
-        
-        service = f"""[Unit]
+
+        # Netz-Mounts ermitteln, die OUTPUT_DIR/WORK_DIR/DB-Pfade berühren
+        net_mounts = self._network_mounts_for_paths([
+            self.output_dir_var.get(),
+            self.work_dir_var.get(),
+            self.mainnet_db_var.get(),
+            self.wallet_db_var.get(),
+        ])
+
+        if net_mounts:
+            after_line = "After=network-online.target " + " ".join(
+                f"{mp.lstrip('/').replace('/', '-')}.mount" for mp in net_mounts
+            )
+            wants_line = "Wants=network-online.target"
+            requires_mounts = "\n".join(f"RequiresMountsFor={mp}" for mp in net_mounts)
+            unit_block = f"""[Unit]
+Description=Chia Database Backup Service
+{after_line}
+{wants_line}
+{requires_mounts}
+"""
+        else:
+            unit_block = """[Unit]
 Description=Chia Database Backup Service
 After=local-fs.target
+"""
 
+        service = f"""{unit_block}
 [Service]
 Type=oneshot
 ExecStart=/bin/bash "{script_path}"
@@ -947,9 +1377,9 @@ WantedBy=multi-user.target
         
         timer = f"""[Unit]
 Description=Chia Database Backup Timer
-Requires={self.service_name_var.get()}.service
 
 [Timer]
+Unit={self.service_name_var.get()}.service
 OnCalendar={on_calendar}
 Persistent=true
 
@@ -958,9 +1388,174 @@ WantedBy=timers.target
 """
         return timer
     
+    def _check_gvfs_paths(self):
+        """Warnt, wenn Backup-Pfade auf einen GVFS-User-Mount zeigen.
+
+        Gibt True zurück, wenn fortgefahren werden darf, False bei Abbruch.
+        """
+        candidates = {
+            'Backup-Ausgabe (OUTPUT_DIR)': self.output_dir_var.get(),
+            'Arbeitsverzeichnis (WORK_DIR)': self.work_dir_var.get(),
+            'Mainnet-DB': self.mainnet_db_var.get(),
+            'Wallet-DB': self.wallet_db_var.get(),
+        }
+        offenders = [(label, path) for label, path in candidates.items()
+                     if path and '/gvfs/' in path]
+        if not offenders:
+            return True
+
+        # Ersten SMB-Pfad extrahieren, um konkreten fstab-Vorschlag zu generieren
+        sample = next((p for _, p in offenders if 'smb-share:' in p), '')
+        srv = shr = ''
+        if sample:
+            marker = 'smb-share:'
+            tail = sample.split(marker, 1)[1]
+            params_part = tail.split('/', 1)[0]
+            params = dict(kv.split('=', 1) for kv in params_part.split(',') if '=' in kv)
+            srv = params.get('server', 'SERVER')
+            shr = params.get('share', 'SHARE')
+        uid = os.getuid()
+
+        return self._show_gvfs_warning_dialog(offenders, srv, shr, uid)
+
+    def _show_gvfs_warning_dialog(self, offenders, srv, shr, uid):
+        """Eigener breiter Warn-Dialog mit scrollbarem Inhalt und Monospace-fstab."""
+        c = self.colors
+        dlg = tk.Toplevel(self.root)
+        dlg.title("GVFS-Pfad erkannt")
+        dlg.configure(bg=c['bg'])
+        dlg.geometry("820x640")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        # Header
+        header = tk.Frame(dlg, bg=c['bg'])
+        header.pack(fill='x', padx=16, pady=(16, 8))
+        tk.Label(header, text="⚠", bg=c['bg'], fg='#f59e0b',
+                 font=('Arial', 22, 'bold')).pack(side='left', padx=(0, 10))
+        tk.Label(header, text="GVFS-Pfad erkannt — Backup im systemd-Service wird scheitern",
+                 bg=c['bg'], fg=c['accent'], font=('Arial', 13, 'bold'),
+                 anchor='w', justify='left', wraplength=720).pack(side='left', fill='x', expand=True)
+
+        # Scrollbarer Text
+        text_frame = tk.Frame(dlg, bg=c['bg'])
+        text_frame.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+
+        sb = tk.Scrollbar(text_frame, bg=c['button_bg'])
+        sb.pack(side='right', fill='y')
+
+        txt = tk.Text(text_frame, wrap='word', bg=c['text_bg'], fg=c['fg'],
+                      insertbackground=c['fg'], font=('Arial', 11),
+                      relief='flat', padx=12, pady=10,
+                      yscrollcommand=sb.set, height=20)
+        txt.pack(side='left', fill='both', expand=True)
+        sb.config(command=txt.yview)
+
+        txt.tag_configure('h', font=('Arial', 11, 'bold'), foreground=c['accent'],
+                          spacing1=8, spacing3=4)
+        txt.tag_configure('path', font=('Monospace', 10), foreground='#7dd3fc',
+                          lmargin1=24, lmargin2=24, spacing3=2)
+        txt.tag_configure('label', font=('Arial', 11, 'bold'), lmargin1=12)
+        txt.tag_configure('code', font=('Monospace', 10), background='#1f2937',
+                          foreground='#e5e7eb', lmargin1=12, lmargin2=12,
+                          spacing1=4, spacing3=4)
+        txt.tag_configure('hint', font=('Arial', 10, 'italic'), foreground='#9ca3af')
+
+        txt.insert('end', "Betroffene Pfade\n", 'h')
+        for label, path in offenders:
+            txt.insert('end', f"• {label}\n", 'label')
+            txt.insert('end', f"{path}\n", 'path')
+
+        txt.insert('end', "\nWarum das nicht funktioniert\n", 'h')
+        txt.insert('end',
+            "GVFS-Mounts existieren nur innerhalb deiner Login-Session "
+            "(Wayland/X11 + DBus + Keyring). Der generierte systemd-Service "
+            "läuft im System-Kontext OHNE deine Session — der Pfad "
+            "/run/user/<UID>/gvfs/… ist dort nicht verfügbar. Beim geplanten "
+            "Lauf scheitern mkdir/Schreibzugriff, oder das Backup landet im "
+            "leeren tmpfs unter /run/user/<UID>/.\n")
+
+        if srv and shr:
+            txt.insert('end', "\nEmpfohlene Lösung: systemweiter CIFS-Mount\n", 'h')
+            txt.insert('end', "1. Diese Zeile als root in /etc/fstab eintragen:\n", 'label')
+            fstab_line = (
+                f"//{srv}/{shr}  /mnt/{shr}  cifs  "
+                f"credentials=/etc/cifs.creds,uid={uid},gid={uid},"
+                f"_netdev,nofail,x-systemd.automount  0 0\n"
+            )
+            txt.insert('end', fstab_line, 'code')
+
+            txt.insert('end', "\n2. Mountpunkt und Credentials anlegen:\n", 'label')
+            txt.insert('end',
+                f"sudo mkdir -p /mnt/{shr}\n"
+                "sudo touch /etc/cifs.creds && sudo chmod 600 /etc/cifs.creds\n",
+                'code')
+
+            txt.insert('end', "\n3. /etc/cifs.creds mit folgendem Inhalt füllen:\n", 'label')
+            txt.insert('end',
+                "username=DEIN_USER\n"
+                "password=DEIN_PASS\n"
+                "domain=WORKGROUP\n",
+                'code')
+
+            txt.insert('end', "\n4. Mount aktivieren:\n", 'label')
+            txt.insert('end',
+                "sudo systemctl daemon-reload\n"
+                "sudo mount -a\n",
+                'code')
+
+            txt.insert('end',
+                f"\n5. Im Generator den Pfad ändern zu /mnt/{shr}/… und neu generieren.\n",
+                'label')
+
+            # Bonus-Hinweis falls Passwort Sonderzeichen enthält
+            txt.insert('end',
+                "\nHinweis: Enthält das Passwort Sonderzeichen wie & oder #, schreib die "
+                "creds-Datei mit einem Heredoc-Editor (bash) oder fish-„read -s\", damit "
+                "die Shell die Zeichen nicht interpretiert.\n",
+                'hint')
+
+        txt.config(state='disabled')
+
+        # Buttons
+        result = {'ok': False}
+        btn_frame = tk.Frame(dlg, bg=c['bg'])
+        btn_frame.pack(fill='x', padx=16, pady=(0, 16))
+
+        def go_on():
+            result['ok'] = True
+            dlg.destroy()
+
+        tk.Button(btn_frame, text="Trotzdem generieren",
+                  bg=c['button_bg'], fg=c['fg'], activebackground=c['button_hover'],
+                  font=('Arial', 11), relief='flat', padx=12, pady=6,
+                  command=go_on).pack(side='right', padx=(8, 0))
+        tk.Button(btn_frame, text="Abbrechen und Pfad ändern",
+                  bg=c['accent'], fg=c['bg'], activebackground=c['button_hover'],
+                  font=('Arial', 11, 'bold'), relief='flat', padx=12, pady=6,
+                  command=dlg.destroy).pack(side='right')
+
+        if srv and shr:
+            def copy_fstab():
+                self.root.clipboard_clear()
+                self.root.clipboard_append(
+                    f"//{srv}/{shr}  /mnt/{shr}  cifs  "
+                    f"credentials=/etc/cifs.creds,uid={uid},gid={uid},"
+                    f"_netdev,nofail,x-systemd.automount  0 0"
+                )
+            tk.Button(btn_frame, text="fstab-Zeile kopieren",
+                      bg=c['button_bg'], fg=c['fg'], activebackground=c['button_hover'],
+                      font=('Arial', 11), relief='flat', padx=12, pady=6,
+                      command=copy_fstab).pack(side='left')
+
+        dlg.wait_window()
+        return result['ok']
+
     def generate_script(self):
         """Generiert alle Dateien"""
         try:
+            if not self._check_gvfs_paths():
+                return
             output_dir = Path(self.script_output_var.get())
             output_dir.mkdir(parents=True, exist_ok=True)
             
@@ -982,33 +1577,202 @@ WantedBy=timers.target
             with open(timer_path, 'w') as f:
                 f.write(self.generate_systemd_timer())
             
-            # Installations-Anleitung
-            install_instructions = f"""# Installation:
+            # Ausführbares install.sh
+            install_script = f"""#!/bin/bash
+# Installiert {service_name}.service und {service_name}.timer in systemd.
+# Idempotent — kann mehrfach ausgeführt werden.
+
+set -eo pipefail
+
+SERVICE_NAME="{service_name}"
+SRC_DIR="{output_dir}"
+SYSTEMD_DIR="/etc/systemd/system"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "→ Erfordert root-Rechte, starte erneut mit sudo..."
+    exec sudo --preserve-env=PATH "$0" "$@"
+fi
+
+echo "→ Kopiere Service- und Timer-Unit nach $SYSTEMD_DIR ..."
+install -m 644 "$SRC_DIR/$SERVICE_NAME.service" "$SYSTEMD_DIR/"
+install -m 644 "$SRC_DIR/$SERVICE_NAME.timer"   "$SYSTEMD_DIR/"
+
+echo "→ systemctl daemon-reload"
+systemctl daemon-reload
+
+# Falls vorher in 'failed'-State, zurücksetzen
+systemctl reset-failed "$SERVICE_NAME.service" "$SERVICE_NAME.timer" 2>/dev/null || true
+
+echo "→ Timer aktivieren und starten"
+systemctl enable --now "$SERVICE_NAME.timer"
+
+echo ""
+echo "✓ Installation abgeschlossen."
+echo ""
+echo "Nächste geplante Ausführungen:"
+systemctl list-timers --no-pager "$SERVICE_NAME.timer" 2>/dev/null || true
+echo ""
+echo "Status prüfen:"
+echo "  systemctl status $SERVICE_NAME.timer"
+echo "  systemctl status $SERVICE_NAME.service"
+echo "  journalctl -u $SERVICE_NAME.service -n 50"
+echo ""
+echo "Einmalig sofort ausführen:"
+echo "  sudo systemctl start $SERVICE_NAME.service"
+"""
+            install_script_path = output_dir / "install.sh"
+            with open(install_script_path, 'w') as f:
+                f.write(install_script)
+            install_script_path.chmod(0o755)
+
+            # Kurze Begleit-Doku (für Lesefaule)
+            install_instructions = f"""# Installation (ausführen):
+
+./install.sh
+
+# Manuell (falls install.sh nicht passt):
 sudo cp {service_path} /etc/systemd/system/
 sudo cp {timer_path} /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable {service_name}.timer
-sudo systemctl start {service_name}.timer
+sudo systemctl enable --now {service_name}.timer
 
 # Status prüfen:
-sudo systemctl status {service_name}.timer
-sudo systemctl list-timers
+systemctl status {service_name}.timer
+systemctl list-timers {service_name}.timer
+journalctl -u {service_name}.service -n 50
 
 # Einmalig ausführen:
 sudo systemctl start {service_name}.service
+
+# Deinstallieren:
+sudo systemctl disable --now {service_name}.timer
+sudo rm /etc/systemd/system/{service_name}.{{service,timer}}
+sudo systemctl daemon-reload
 """
-            
+
             instructions_path = output_dir / "INSTALLATION.txt"
             with open(instructions_path, 'w') as f:
                 f.write(install_instructions)
             
+            # Aktuelle Eingaben als Default-Profil speichern (für nächsten Start)
+            self._save_default_profile()
+
             self._show_generate_success(output_dir)
-            
+
             # Vorschau aktualisieren
             self.update_preview()
-            
+
         except Exception as e:
             messagebox.showerror("Fehler", f"Fehler beim Generieren:\n{e}")
+
+    # ---------- Profil-Persistenz (JSON) ----------
+
+    def _profile_dir(self):
+        return Path.home() / '.config' / 'chia-backup-generator'
+
+    def _default_profile_path(self):
+        return self._profile_dir() / 'last_inputs.json'
+
+    def _collect_state(self):
+        """Sammelt alle GUI-Eingaben in ein serialisierbares Dict."""
+        return {
+            'version': 1,
+            'mainnet_db': self.mainnet_db_var.get(),
+            'wallet_db': self.wallet_db_var.get(),
+            'use_wallet': bool(self.use_wallet_var.get()),
+            'work_dir': self.work_dir_var.get(),
+            'output_dir': self.output_dir_var.get(),
+            'script_output': self.script_output_var.get(),
+            'service_name': self.service_name_var.get(),
+            'schedule_type': self.schedule_type_var.get(),
+            'schedule_day': self.schedule_day_var.get(),
+            'schedule_hour': self.hour_var.get(),
+            'schedule_minute': self.minute_var.get(),
+            'compression_level': self.compression_level_var.get(),
+            'lz4_options': {k: bool(v.get()) for k, v in self.lz4_vars.items()},
+        }
+
+    def _apply_state(self, data):
+        """Wendet ein zuvor gespeichertes Profil auf die GUI an."""
+        mapping = {
+            'mainnet_db': self.mainnet_db_var,
+            'wallet_db': self.wallet_db_var,
+            'work_dir': self.work_dir_var,
+            'output_dir': self.output_dir_var,
+            'script_output': self.script_output_var,
+            'service_name': self.service_name_var,
+            'schedule_type': self.schedule_type_var,
+            'schedule_day': self.schedule_day_var,
+            'schedule_hour': self.hour_var,
+            'schedule_minute': self.minute_var,
+            'compression_level': self.compression_level_var,
+        }
+        for key, var in mapping.items():
+            if key in data and isinstance(data[key], str):
+                var.set(data[key])
+        if 'use_wallet' in data:
+            self.use_wallet_var.set(bool(data['use_wallet']))
+        for k, v in (data.get('lz4_options') or {}).items():
+            if k in self.lz4_vars:
+                self.lz4_vars[k].set(bool(v))
+
+    def _save_state(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(self._collect_state(), f, indent=2, ensure_ascii=False)
+
+    def _load_state(self, path):
+        with open(path, 'r', encoding='utf-8') as f:
+            self._apply_state(json.load(f))
+
+    def _save_default_profile(self):
+        try:
+            self._save_state(self._default_profile_path())
+        except Exception as e:
+            # Nicht fatal — nur in der Konsole loggen
+            print(f"Profil konnte nicht gespeichert werden: {e}")
+
+    def _load_default_profile(self):
+        path = self._default_profile_path()
+        if path.exists():
+            try:
+                self._load_state(path)
+            except Exception as e:
+                print(f"Profil konnte nicht geladen werden: {e}")
+
+    def save_profile_as(self):
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Profil speichern",
+            initialdir=str(self._profile_dir()),
+            initialfile=f"{self.service_name_var.get() or 'profil'}.json",
+            defaultextension='.json',
+            filetypes=[("JSON-Profil", "*.json"), ("Alle Dateien", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            self._save_state(path)
+            messagebox.showinfo("Profil gespeichert", f"Gespeichert nach:\n{path}", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Fehler", f"Konnte Profil nicht speichern:\n{e}", parent=self.root)
+
+    def load_profile_from(self):
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Profil laden",
+            initialdir=str(self._profile_dir()) if self._profile_dir().exists() else str(Path.home()),
+            filetypes=[("JSON-Profil", "*.json"), ("Alle Dateien", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            self._load_state(path)
+            self.update_preview()
+            messagebox.showinfo("Profil geladen", f"Geladen aus:\n{path}", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Fehler", f"Konnte Profil nicht laden:\n{e}", parent=self.root)
     
     def run_oneshot_backup(self):
         """Führt ein einmaliges Backup aus"""
