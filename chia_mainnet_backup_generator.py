@@ -584,6 +584,7 @@ class ChiaBackupGenerator:
             'script_output': f'/home/{self.username}/chia_backup_service',
             'service_name': 'chia-backup',
             'compression_level': '6',
+            'keep_generations': '1',
             'use_wallet': False,
             'schedule_type': 'weekly',
             'schedule_day': 'Mo',
@@ -798,14 +799,20 @@ class ChiaBackupGenerator:
         self.work_dir_var = tk.StringVar(value=self.defaults['work_dir'])
         ttk.Entry(frame, textvariable=self.work_dir_var, width=40, font=('Arial', 12)).grid(row=3, column=1, padx=5, sticky='ew')
         ttk.Button(frame, text="  Durchsuchen  ", style='Browse.TButton',
-                   command=lambda: self.browse_directory(self.work_dir_var)).grid(row=3, column=2, padx=5)
+                   command=lambda: self.browse_directory(
+                       self.work_dir_var,
+                       space_factor=self._work_space_factor(),
+                       label="Arbeitsordner")).grid(row=3, column=2, padx=5)
 
         # Ausgabeordner
         ttk.Label(frame, text="Ausgabeordner (Backups):").grid(row=4, column=0, sticky='w', pady=8)
         self.output_dir_var = tk.StringVar(value=self.defaults['output_dir'])
         ttk.Entry(frame, textvariable=self.output_dir_var, width=40, font=('Arial', 12)).grid(row=4, column=1, padx=5, sticky='ew')
         ttk.Button(frame, text="  Durchsuchen  ", style='Browse.TButton',
-                   command=lambda: self.browse_directory(self.output_dir_var)).grid(row=4, column=2, padx=5)
+                   command=lambda: self.browse_directory(
+                       self.output_dir_var,
+                       space_factor=self.OUTPUT_SPACE_FACTOR,
+                       label="Ausgabeordner")).grid(row=4, column=2, padx=5)
 
         # Script-Ausgabe
         ttk.Label(frame, text="Script-Ausgabepfad:").grid(row=5, column=0, sticky='w', pady=8)
@@ -940,6 +947,23 @@ class ChiaBackupGenerator:
                 cursor='hand2'
             ).grid(row=row, column=0, columnspan=2, sticky='w', pady=3)
             row += 1
+
+        # Aufbewahrung alter Backups
+        ttk.Separator(frame, orient='horizontal').grid(
+            row=row, column=0, columnspan=2, sticky='ew', pady=15)
+        row += 1
+        ttk.Label(frame, text="Aufbewahrung", style='Header.TLabel').grid(
+            row=row, column=0, columnspan=2, sticky='w', pady=10)
+        row += 1
+
+        ttk.Label(frame, text="Generationen behalten:").grid(row=row, column=0, sticky='w', pady=8)
+        self.keep_generations_var = tk.StringVar(value=self.defaults['keep_generations'])
+        ttk.Spinbox(frame, from_=1, to=20, textvariable=self.keep_generations_var,
+                    width=5, font=('Arial', 12)).grid(row=row, column=1, sticky='w', padx=5)
+        row += 1
+        ttk.Label(frame, text="Pro Datenbank werden die neuesten N Archive im Ausgabeordner behalten.").grid(
+            row=row, column=0, columnspan=2, sticky='w', padx=5, pady=5)
+        row += 1
 
         # -k und --rm schließen sich gegenseitig aus
         self._lz4_mutex_guard = False
@@ -1084,7 +1108,9 @@ sudo systemctl disable {service_name}.timer
 ## Wichtige Hinweise:
 - Das Backup-Script wird als User '{self.username}' ausgeführt
 - Stelle sicher, dass alle Pfade korrekt sind und Schreibrechte bestehen
-- Alte .lz4-Dateien werden vor jedem Backup automatisch gelöscht
+- Vor dem Start prüft das Script Mounts und freien Speicherplatz und bricht sonst ab
+- Kompression läuft im Arbeitsordner; erst danach wird ins Ziel verschoben
+- Pro Datenbank werden die neuesten {self.keep_generations_var.get()} Archive behalten, ältere gelöscht
 - Zeitplan: {self.get_schedule_description()}
 """
             
@@ -1158,12 +1184,112 @@ sudo systemctl disable {service_name}.timer
         if dlg.result:
             var.set(dlg.result)
 
-    def browse_directory(self, var):
+    def browse_directory(self, var, space_factor=None, label=''):
+        """Ordner auswählen. Ist space_factor gesetzt, wird die Auswahl
+        abgelehnt, wenn auf dem Ziel-Dateisystem zu wenig Platz frei ist."""
         current = var.get()
         initialdir = current if current and Path(current).is_dir() else str(Path.home())
-        dlg = FileBrowserDialog(self.root, self.colors, "Ordner auswählen", mode='directory', initialdir=initialdir)
-        if dlg.result:
-            var.set(dlg.result)
+        while True:
+            dlg = FileBrowserDialog(self.root, self.colors, "Ordner auswählen",
+                                    mode='directory', initialdir=initialdir)
+            if not dlg.result:
+                return
+            if space_factor is None:
+                var.set(dlg.result)
+                return
+            ok, message = self._check_space_for(dlg.result, space_factor, label)
+            if ok:
+                var.set(dlg.result)
+                return
+            # Auswahl blockieren und erneut fragen
+            messagebox.showerror("Zu wenig Speicherplatz", message)
+            initialdir = dlg.result
+
+    # ------------------------------------------------------------------
+    # Speicherplatz-Prüfung (dieselben Faktoren wie im generierten Script)
+    # ------------------------------------------------------------------
+
+    def _work_space_factor(self):
+        """VACUUM-Kopie + lz4-Archiv; mit -k bleibt die Kopie zusätzlich liegen."""
+        return 2.0 if self.lz4_vars['preserve'].get() else 1.5
+
+    OUTPUT_SPACE_FACTOR = 1.2   # neues Archiv, während der alte Stand noch liegt
+
+    def _source_size_bytes(self):
+        """Größe der zu sichernden Datenbanken (Mainnet + ggf. Wallet) in Bytes.
+        0 bedeutet: Quellgröße unbekannt, keine Prüfung möglich."""
+        try:
+            total = os.path.getsize(self.mainnet_db_var.get())
+        except OSError:
+            return 0
+        if self.use_wallet_var.get():
+            pattern = Path(self.wallet_db_var.get())
+            try:
+                matches = sorted(pattern.parent.glob(pattern.name))
+                if matches:
+                    total += os.path.getsize(matches[0])
+            except OSError:
+                pass
+        return total
+
+    @staticmethod
+    def _free_bytes(path):
+        """Freier Platz auf dem Dateisystem eines Pfades. Existiert der Pfad
+        noch nicht, wird der erste vorhandene übergeordnete Ordner genutzt."""
+        p = Path(path)
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        return shutil.disk_usage(p).free
+
+    @staticmethod
+    def _gib(num_bytes):
+        return f"{num_bytes / 1024 ** 3:.1f} GiB"
+
+    def _confirm_space_before_generate(self):
+        """Prüft beide Zielordner vor dem Generieren. Bei Unterschreitung
+        Rückfrage; Standard ist Abbruch. Gibt True zurück, wenn fortgefahren
+        werden darf."""
+        checks = [
+            (self.work_dir_var.get(), self._work_space_factor(), "Arbeitsordner"),
+            (self.output_dir_var.get(), self.OUTPUT_SPACE_FACTOR, "Ausgabeordner"),
+        ]
+        problems = []
+        for path, factor, label in checks:
+            if not path:
+                continue
+            ok, message = self._check_space_for(path, factor, label)
+            if not ok:
+                problems.append(message)
+        if not problems:
+            return True
+        return messagebox.askyesno(
+            "Zu wenig Speicherplatz",
+            "\n\n".join(problems)
+            + "\n\nDas generierte Script würde beim Lauf abbrechen.\n"
+              "Trotzdem generieren?",
+            default='no')
+
+    def _check_space_for(self, path, factor, label):
+        """Prüft, ob Faktor * Quellgröße frei ist. Gibt (ok, Meldung) zurück."""
+        src = self._source_size_bytes()
+        if src <= 0:
+            return True, ''     # Quelle nicht lesbar - nicht blockieren
+        need = int(src * factor)
+        try:
+            free = self._free_bytes(path)
+        except OSError as e:
+            return True, f"Freier Platz nicht ermittelbar: {e}"
+        if free >= need:
+            return True, ''
+        return False, (
+            f"Der gewählte {label} hat zu wenig freien Speicherplatz.\n\n"
+            f"Ordner:      {path}\n"
+            f"Verfügbar:   {self._gib(free)}\n"
+            f"Benötigt:    {self._gib(need)}  "
+            f"({factor} × {self._gib(src)} Quelldaten)\n"
+            f"Es fehlen:   {self._gib(need - free)}\n\n"
+            "Bitte einen Datenträger mit mehr Platz wählen."
+        )
     
     def update_schedule_ui(self):
         if self.schedule_type_var.get() == 'weekly':
@@ -1211,26 +1337,96 @@ sudo systemctl disable {service_name}.timer
         lz4_opts_list += [v for k, v in flags.items() if self.lz4_vars[k].get()]
         lz4_opts_array = ' '.join(lz4_opts_list)
 
-        test_line = ('    lz4 -t "$out"'
+        test_line = ('    echo "Prüfe Archiv-Integrität..."\n    lz4 -t -q "$out"'
                      if self.lz4_vars['test'].get() else '')
+
+        # Platzbedarf im Arbeitsverzeichnis hängt davon ab, ob die VACUUM-Kopie
+        # während der Kompression gelöscht wird (--rm) oder liegen bleibt (-k).
+        work_factor = '2.0' if self.lz4_vars['preserve'].get() else '1.5'
 
         script = f"""#!/bin/bash
 # Chia Mainnet Backup Script
 # Generiert von: Chia Mainnet Backup Script Generator
 
-set -eo pipefail
+set -euo pipefail
 
 MAINNET_DB="{self.mainnet_db_var.get()}"
 WALLET_DB_PATTERN="{self.wallet_db_var.get()}"
 WORK_DIR="{self.work_dir_var.get()}"
 OUTPUT_DIR="{self.output_dir_var.get()}"
 USE_WALLET={str(self.use_wallet_var.get()).lower()}
+KEEP_GENERATIONS={self.keep_generations_var.get()}
+
+# Mindestens freier Platz als Faktor der Quell-Datenbankgröße:
+#   WORK   = VACUUM-Kopie + parallel entstehendes lz4-Archiv
+#   OUTPUT = neues Archiv, während der alte Stand noch dort liegt
+MIN_FREE_FACTOR_WORK={work_factor}
+MIN_FREE_FACTOR_OUTPUT=1.2
+
+# Auf true setzen, wenn Arbeits-/Ausgabeordner absichtlich auf der
+# Root-Partition liegen sollen (dann entfällt die Mount-Prüfung).
+ALLOW_ROOT_FS=false
+
 LZ4_OPTS=({lz4_opts_array})
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
-for cmd in sqlite3 lz4; do
+for cmd in sqlite3 lz4 awk stat df du; do
     command -v "$cmd" &>/dev/null || {{ echo "FEHLER: '$cmd' nicht installiert." >&2; exit 1; }}
 done
+
+# ---------------------------------------------------------------------------
+# Hilfsfunktionen für die Vorprüfungen
+# ---------------------------------------------------------------------------
+
+# Mountpunkt eines Pfades ermitteln, auch wenn der Pfad noch nicht existiert.
+mount_point_of() {{
+    local p="$1"
+    while [ ! -e "$p" ] && [ "$p" != "/" ]; do
+        p=$(dirname "$p")
+    done
+    stat -c '%m' -- "$p"
+}}
+
+# Externe Datenträger MÜSSEN gemountet sein. Steht der Mount z.B. mit 'nofail'
+# in der fstab und fehlt beim Timer-Lauf, würde mkdir -p den Ordner auf der
+# Root-Partition anlegen und diese mit mehreren hundert GB volllaufen lassen.
+require_mounted() {{
+    local label="$1" path="$2" mp
+    mp=$(mount_point_of "$path")
+    if [ "$mp" = "/" ] && [ "$ALLOW_ROOT_FS" != "true" ]; then
+        echo "FEHLER: $label ($path) liegt auf der Root-Partition." >&2
+        echo "       Der erwartete Datenträger ist nicht gemountet. Abbruch." >&2
+        echo "       (Bewusst gewollt? Dann ALLOW_ROOT_FS=true setzen.)" >&2
+        exit 1
+    fi
+    echo "Mount OK: $label -> $mp"
+}}
+
+gib() {{ awk -v k="$1" 'BEGIN {{ printf "%.1f", k / 1048576 }}'; }}
+
+# Freier Platz in KiB auf dem Dateisystem eines Pfades
+free_kb() {{
+    df -Pk "$(mount_point_of "$1")" | awk 'NR == 2 {{ print $4 }}'
+}}
+
+# Prüft, ob Faktor * Quellgröße auf dem Ziel-Dateisystem frei ist.
+check_space() {{
+    local label="$1" path="$2" factor="$3" free need
+    free=$(free_kb "$path")
+    need=$(awk -v s="$SRC_KB" -v f="$factor" 'BEGIN {{ printf "%d", s * f }}')
+    echo "Platz $label: $(gib "$free") GiB frei, $(gib "$need") GiB benötigt (Faktor $factor)"
+    if [ "$free" -lt "$need" ]; then
+        echo "FEHLER: zu wenig freier Platz für $label ($path). Abbruch." >&2
+        exit 1
+    fi
+}}
+
+# Bei Fehlern halbfertige Dateien im Arbeitsverzeichnis entfernen
+cleanup_on_error() {{
+    echo "FEHLER aufgetreten - räume Arbeitsverzeichnis auf..." >&2
+    find "$WORK_DIR" -maxdepth 1 -name "*_$TIMESTAMP.sqlite*" -delete 2>/dev/null || true
+}}
+trap cleanup_on_error ERR
 
 # Komprimiert in WORK_DIR (Staging), NICHT direkt nach OUTPUT_DIR.
 # Erst nach erfolgreichem Abschluss aller Backups wird ins Ziel verschoben.
@@ -1246,18 +1442,35 @@ backup_db() {{
 }}
 
 echo "=== Chia Backup gestartet: $(date) ==="
+
+[ -f "$MAINNET_DB" ] || {{ echo "FEHLER: Mainnet-DB nicht gefunden: $MAINNET_DB" >&2; exit 1; }}
+
+# Wallet-DB vorab auflösen, damit sie in die Platzberechnung eingeht.
+WALLET_DB_FILE=""
+if [ "$USE_WALLET" = "true" ]; then
+    WALLET_DB_FILE=$(find "$(dirname "$WALLET_DB_PATTERN")" -maxdepth 1 \\
+        -name "$(basename "$WALLET_DB_PATTERN")" 2>/dev/null | head -n 1) || true
+    [ -n "$WALLET_DB_FILE" ] \\
+        || echo "WARNUNG: Wallet-DB nicht gefunden unter $WALLET_DB_PATTERN" >&2
+fi
+
+# --- Vorprüfungen: Mounts und freier Speicherplatz -------------------------
+require_mounted "Arbeitsverzeichnis" "$WORK_DIR"
+require_mounted "Ausgabeordner" "$OUTPUT_DIR"
+
+SRC_KB=$(du -k -c "$MAINNET_DB" ${{WALLET_DB_FILE:+"$WALLET_DB_FILE"}} \\
+    | awk 'END {{ print $1 }}')
+echo "Quell-Datenbanken: $(gib "$SRC_KB") GiB"
+
+check_space "Arbeitsverzeichnis" "$WORK_DIR" "$MIN_FREE_FACTOR_WORK"
+check_space "Ausgabeordner" "$OUTPUT_DIR" "$MIN_FREE_FACTOR_OUTPUT"
+
 mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
 
 backup_db "$MAINNET_DB" "blockchain_v2_mainnet"
 
-if [ "$USE_WALLET" = "true" ]; then
-    WALLET_DB_FILE=$(find "$(dirname "$WALLET_DB_PATTERN")" -maxdepth 1 \\
-        -name "$(basename "$WALLET_DB_PATTERN")" 2>/dev/null | head -n 1) || true
-    if [ -n "$WALLET_DB_FILE" ]; then
-        backup_db "$WALLET_DB_FILE" "$(basename "$WALLET_DB_FILE" .sqlite)"
-    else
-        echo "WARNUNG: Wallet-DB nicht gefunden unter $WALLET_DB_PATTERN" >&2
-    fi
+if [ -n "$WALLET_DB_FILE" ]; then
+    backup_db "$WALLET_DB_FILE" "$(basename "$WALLET_DB_FILE" .sqlite)"
 fi
 
 # Übertrage neue Backups erst, NACHDEM alle Schritte erfolgreich waren.
@@ -1276,8 +1489,16 @@ for f in "${{NEW_FILES[@]}}"; do
     mv -f "$f" "$OUTPUT_DIR/"
 done
 
-# Erst jetzt alte Backups (anderer Timestamp) entfernen
-find "$OUTPUT_DIR" -maxdepth 1 -name "*.lz4" ! -name "*_$TIMESTAMP.sqlite.lz4" -delete
+# Alte Backups entfernen: pro Backup-Familie (Name ohne Timestamp)
+# nur die neuesten $KEEP_GENERATIONS Stände behalten.
+echo "Entferne alte Backups (behalte $KEEP_GENERATIONS)..."
+find "$OUTPUT_DIR" -maxdepth 1 -name "*.sqlite.lz4" -printf '%f\\n' \\
+    | sed -E 's/_[0-9]{{8}}_[0-9]{{6}}\\.sqlite\\.lz4$//' | sort -u \\
+    | while read -r base; do
+        ls -1t "$OUTPUT_DIR/${{base}}"_*.sqlite.lz4 2>/dev/null \\
+            | tail -n +$((KEEP_GENERATIONS + 1)) \\
+            | xargs -r rm -f
+      done
 
 # Arbeitsverzeichnis aufräumen
 find "$WORK_DIR" -maxdepth 1 \\( -name "*.sqlite" -o -name "*.lz4" \\) -delete 2>/dev/null || true
@@ -1287,18 +1508,30 @@ ls -lh "$OUTPUT_DIR"/*.lz4 2>/dev/null || true
 """
         return script
     
-    def _network_mounts_for_paths(self, paths):
-        """Findet alle Netzwerk-Mountpunkte (cifs/nfs/sshfs/fuse-davfs), unter denen
-        einer der gegebenen Pfade liegt. Gibt sortierte Liste der Mountpunkte zurück."""
-        net_fstypes = {'cifs', 'smb3', 'nfs', 'nfs4', 'sshfs',
-                       'fuse.sshfs', 'fuse.davfs', 'davfs', 'fuse.rclone'}
+    NET_FSTYPES = {'cifs', 'smb3', 'nfs', 'nfs4', 'sshfs',
+                   'fuse.sshfs', 'fuse.davfs', 'davfs', 'fuse.rclone'}
+
+    def _mounts_for_paths(self, paths, only_network):
+        """Findet alle Mountpunkte, unter denen einer der gegebenen Pfade liegt.
+
+        only_network=True  -> nur Netzwerk-Dateisysteme (cifs/nfs/sshfs/...)
+        only_network=False -> alle echten Mounts außer '/' (also auch lokale
+                              Datenträger wie eine externe Platte unter /mnt/...)
+        Gibt sortierte Liste der Mountpunkte zurück."""
         mounts = []
         try:
             with open('/proc/mounts', 'r') as f:
                 for line in f:
                     parts = line.split()
-                    if len(parts) >= 3 and parts[2] in net_fstypes:
-                        mounts.append(parts[1])
+                    if len(parts) < 3:
+                        continue
+                    mountpoint, fstype = parts[1], parts[2]
+                    if only_network:
+                        if fstype in self.NET_FSTYPES:
+                            mounts.append(mountpoint)
+                    elif mountpoint != '/' and not mountpoint.startswith(
+                            ('/proc', '/sys', '/dev', '/run', '/snap')):
+                        mounts.append(mountpoint)
         except OSError:
             return []
 
@@ -1324,31 +1557,34 @@ ls -lh "$OUTPUT_DIR"/*.lz4 2>/dev/null || true
         script_path = os.path.join(self.script_output_var.get(),
                                    f"{self.service_name_var.get()}.sh")
 
-        # Netz-Mounts ermitteln, die OUTPUT_DIR/WORK_DIR/DB-Pfade berühren
-        net_mounts = self._network_mounts_for_paths([
+        paths = [
             self.output_dir_var.get(),
             self.work_dir_var.get(),
             self.mainnet_db_var.get(),
             self.wallet_db_var.get(),
-        ])
+        ]
+        # Netz-Mounts brauchen zusätzlich network-online.target,
+        # alle beteiligten Mounts (auch lokale Platten) brauchen RequiresMountsFor.
+        net_mounts = self._mounts_for_paths(paths, only_network=True)
+        all_mounts = self._mounts_for_paths(paths, only_network=False)
+
+        lines = ["[Unit]", "Description=Chia Database Backup Service"]
+
+        after = ["local-fs.target"]
+        if net_mounts:
+            after.insert(0, "network-online.target")
+        after += [f"{mp.lstrip('/').replace('/', '-')}.mount" for mp in net_mounts]
+        lines.append("After=" + " ".join(after))
 
         if net_mounts:
-            after_line = "After=network-online.target " + " ".join(
-                f"{mp.lstrip('/').replace('/', '-')}.mount" for mp in net_mounts
-            )
-            wants_line = "Wants=network-online.target"
-            requires_mounts = "\n".join(f"RequiresMountsFor={mp}" for mp in net_mounts)
-            unit_block = f"""[Unit]
-Description=Chia Database Backup Service
-{after_line}
-{wants_line}
-{requires_mounts}
-"""
-        else:
-            unit_block = """[Unit]
-Description=Chia Database Backup Service
-After=local-fs.target
-"""
+            lines.append("Wants=network-online.target")
+
+        # Ein RequiresMountsFor mit allen Pfaden: systemd wartet auf die Mounts
+        # und bricht ab, statt bei fehlendem Mount auf die Root-Partition zu schreiben.
+        if all_mounts:
+            lines.append("RequiresMountsFor=" + " ".join(all_mounts))
+
+        unit_block = "\n".join(lines) + "\n"
 
         service = f"""{unit_block}
 [Service]
@@ -1556,6 +1792,9 @@ WantedBy=timers.target
         try:
             if not self._check_gvfs_paths():
                 return
+            # Auch manuell eingetippte Pfade gegen den Platzbedarf prüfen
+            if not self._confirm_space_before_generate():
+                return
             output_dir = Path(self.script_output_var.get())
             output_dir.mkdir(parents=True, exist_ok=True)
             
@@ -1689,6 +1928,7 @@ sudo systemctl daemon-reload
             'schedule_hour': self.hour_var.get(),
             'schedule_minute': self.minute_var.get(),
             'compression_level': self.compression_level_var.get(),
+            'keep_generations': self.keep_generations_var.get(),
             'lz4_options': {k: bool(v.get()) for k, v in self.lz4_vars.items()},
         }
 
@@ -1706,6 +1946,7 @@ sudo systemctl daemon-reload
             'schedule_hour': self.hour_var,
             'schedule_minute': self.minute_var,
             'compression_level': self.compression_level_var,
+            'keep_generations': self.keep_generations_var,
         }
         for key, var in mapping.items():
             if key in data and isinstance(data[key], str):
@@ -1778,12 +2019,17 @@ sudo systemctl daemon-reload
         """Führt ein einmaliges Backup aus"""
         if messagebox.askyesno("Bestätigung", 
                                "Einmal-Backup jetzt ausführen?"):
+            # Script-Inhalt HIER im Hauptthread generieren, denn
+            # generate_backup_script() liest Tkinter-Variablen und
+            # Tkinter ist nicht threadsicher.
+            script_content = self.generate_backup_script()
             # In separatem Thread ausführen, um GUI nicht zu blockieren
-            thread = threading.Thread(target=self._execute_backup)
+            thread = threading.Thread(target=self._execute_backup,
+                                      args=(script_content,))
             thread.daemon = True
             thread.start()
     
-    def _execute_backup(self):
+    def _execute_backup(self, script_content):
         """Führt das Backup im Hintergrund aus"""
         try:
             # GUI zurücksetzen
@@ -1792,8 +2038,6 @@ sudo systemctl daemon-reload
             self.root.after(0, lambda: self.status_var.set("Backup läuft..."))
             
             self.root.after(0, lambda: self.log_output("=== Starte Backup-Prozess ==="))
-            
-            script_content = self.generate_backup_script()
             
             # Temporäres Script erstellen
             temp_script = Path("/tmp/chia_backup_oneshot.sh")
@@ -1808,10 +2052,13 @@ sudo systemctl daemon-reload
             self.root.after(0, lambda: self.log_output("Führe Backup aus..."))
             self.root.after(0, lambda: self.log_output(""))
             
+            # stderr in stdout umleiten: lz4 -v schreibt Fortschritt auf
+            # stderr. Zwei getrennte Pipes können sich gegenseitig
+            # blockieren (Deadlock), wenn ein Puffer volläuft.
             process = subprocess.Popen(
                 ['bash', str(temp_script)],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1
             )
@@ -1826,15 +2073,6 @@ sudo systemctl daemon-reload
                 if step_index < len(progress_steps):
                     self.root.after(0, lambda v=progress_steps[step_index]: self.progress_var.set(v))
                     step_index += 1
-            
-            # Stderr lesen
-            stderr_output = process.stderr.read()
-            if stderr_output:
-                self.root.after(0, lambda: self.log_output(""))
-                self.root.after(0, lambda: self.log_output("=== Fehlerausgabe ===", True))
-                for line in stderr_output.split('\n'):
-                    if line.strip():
-                        self.root.after(0, lambda l=line: self.log_output(l, True))
             
             process.wait()
             
@@ -1938,7 +2176,9 @@ sudo systemctl daemon-reload
     def enable_service(self):
         lines = []
         all_ok = True
-        for action, timer in [("enable", False), ("start", True)]:
+        # Der TIMER muss enabled werden (nicht der Service), sonst läuft
+        # das Backup bei jedem Boot und der Timer überlebt keinen Neustart.
+        for action, timer in [("enable", True), ("start", True)]:
             ok, unit, out = self._run_systemctl(action, timer)
             lines.append(f"$ systemctl {action} {unit}")
             if out:
@@ -1952,7 +2192,9 @@ sudo systemctl daemon-reload
     def disable_service(self):
         lines = []
         all_ok = True
-        for action, timer in [("stop", True), ("disable", False)]:
+        # Auch hier: den TIMER disablen, sonst startet er nach dem
+        # nächsten Reboot einfach wieder.
+        for action, timer in [("stop", True), ("disable", True)]:
             ok, unit, out = self._run_systemctl(action, timer)
             lines.append(f"$ systemctl {action} {unit}")
             if out:

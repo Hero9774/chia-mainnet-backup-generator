@@ -8,9 +8,14 @@ GUI-Anwendung (Tkinter, Dark-Theme) zur Generierung von automatisierten Backup-S
 
 - Generiert ein Bash-Backup-Script (`sqlite3 VACUUM INTO` + LZ4-Komprimierung)
 - Erstellt passende systemd `.service`- und `.timer`-Dateien für wöchentliche/monatliche Ausführung
+- Prüft freien Speicherplatz schon bei der Ordnerauswahl und blockiert zu kleine Datenträger
+- Prüft vor jedem Lauf, ob die Zieldatenträger gemountet sind — schützt die Systempartition
+- Staging-Workflow: Kompression im Arbeitsordner, Verschieben ins Ziel erst nach Erfolg
+- Aufbewahrung mehrerer Backup-Generationen pro Datenbank
 - Integrierte systemd-Verwaltung (enable / disable / restart / status) über `pkexec`
 - Einmal-Backup direkt aus der GUI ausführbar
 - Live-Vorschau aller generierten Dateien
+- Datei-Browser mit SMB-Unterstützung und Profil-Persistenz
 
 ## Voraussetzungen
 
@@ -34,13 +39,23 @@ Erfordert eine grafische Umgebung (X11 oder Wayland). Keine weiteren Abhängigke
 
 | Datei | Beschreibung |
 |-------|-------------|
-| `<name>.sh` | Bash-Script: VACUUM INTO + LZ4, mit `PRAGMA busy_timeout` |
-| `<name>.service` | systemd Oneshot-Service |
+| `<name>.sh` | Bash-Script: Vorprüfungen, VACUUM INTO + LZ4, Staging-Transfer, Retention |
+| `<name>.service` | systemd Oneshot-Service (mit `RequiresMountsFor`) |
 | `<name>.timer` | systemd-Timer (`OnCalendar`) |
-| `INSTALLATION.txt` | Schritt-für-Schritt-Installationsanleitung |
+| `install.sh` | Idempotentes Installationsscript (Units kopieren, `daemon-reload`, `enable --now`) |
+
+## Sicherheitsnetze im generierten Script
+
+Vor dem ersten Schreibvorgang prüft das Script zwei Dinge und bricht andernfalls ab:
+
+- **Mount-Prüfung**: Liegt der Arbeits- oder Ausgabeordner auf der Root-Partition, gilt der erwartete Datenträger als nicht eingebunden — typisch bei `nofail` in der `/etc/fstab`. Ohne diese Prüfung würde `mkdir -p` den Ordner still auf der Systemplatte anlegen und eine mehrere hundert GB große VACUUM-Kopie sie volllaufen lassen. Bewusst gewollte Root-Pfade lassen sich über `ALLOW_ROOT_FS=true` erlauben.
+- **Speicherplatz-Prüfung**: Benötigt wird ein Faktor der Quell-Datenbankgröße — **1.5** im Arbeitsordner (VACUUM-Kopie plus entstehendes Archiv; **2.0** bei `-k`, da die Kopie dort liegen bleibt) und **1.2** im Ausgabeordner (neues Archiv, während der alte Stand noch liegt). Dieselbe Rechnung blockiert schon in der GUI die Auswahl eines zu kleinen Ordners.
+
+Komprimiert wird immer im Arbeitsordner; ins Ziel verschoben wird erst, wenn alle Datenbanken erfolgreich gesichert und verifiziert sind. Bricht ein Schritt ab, räumt ein `ERR`-Trap die Fragmente auf und der vorhandene Backup-Stand bleibt unangetastet.
 
 ## Hinweise
 
-- Die Wallet-DB wird per Glob (`blockchain_wallet_v2_*.sqlite`) gesucht, da der Fingerprint im Dateinamen vom Master-Key abhängt.
-- Das Script verwendet `set -eo pipefail` und `PRAGMA busy_timeout=30000`, um Fehler bei laufendem Chia-Daemon abzufangen.
+- Die Wallet-DB wird per Glob (`blockchain_wallet_v2_*.sqlite`) gesucht, da der Fingerprint im Dateinamen vom Master-Key abhängt. Sie wird vor den Prüfungen aufgelöst, damit ihre Größe in den Platzbedarf eingeht.
+- Das Script verwendet `set -euo pipefail` und `PRAGMA busy_timeout=30000`, um Fehler bei laufendem Chia-Daemon abzufangen.
 - Der lz4-Flag `-t` (Verifikation) wird als separater Schritt nach der Komprimierung eingefügt, nicht als Kompressionsparameter.
+- Alte Backups werden pro Datenbank-Familie aufgeräumt (Dateiname ohne Zeitstempel), gesteuert über „Generationen behalten" im Tab *Kompression*.
