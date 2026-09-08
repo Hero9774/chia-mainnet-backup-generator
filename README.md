@@ -4,6 +4,12 @@
 
 GUI-Anwendung (Tkinter, Dark-Theme) zur Generierung von automatisierten Backup-Skripten für die Chia-Blockchain-Datenbank unter Linux.
 
+> **English summary** — A Tkinter GUI that generates automated backup scripts for the Chia blockchain database on Linux. It writes a Bash script (`sqlite3 VACUUM INTO` plus LZ4 compression) along with matching systemd `.service` and `.timer` units for weekly or monthly runs.
+>
+> Backing up a 240 GB SQLite database has two failure modes that silently destroy a system, and this tool guards against both. If the work or output directory resolves to the root partition, the expected drive is not mounted — a common outcome with `nofail` in `/etc/fstab` — so the script aborts instead of letting `mkdir -p` quietly fill the system disk. It also verifies free space up front: 1.5× the source database size in the work directory (2.0× with `lz4 -k`) and 1.2× in the output directory. The same calculation runs in the GUI, which refuses a directory that is too small and tells you exactly how much is missing.
+>
+> Compression happens in the work directory; archives are moved to their destination only after every database has been backed up and verified, so a failed run leaves the previous backup untouched. Retention keeps N generations per database. The rest of the documentation is in German — the generated scripts and their comments are German as well.
+
 ## Funktionen
 
 - Generiert ein Bash-Backup-Script (`sqlite3 VACUUM INTO` + LZ4-Komprimierung)
